@@ -1,0 +1,21 @@
+services:
+  db:
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_USER: postgres
+      POSTGRES_PASSWORD: password
+      POSTGRES_DB: alertadb
+    ports:
+      - "5432:5432"
+
+  api:
+    build: .
+    ports:
+      - "8080:8080"
+    depends_on:
+      - db
+    volumes:
+      - ./firebase-key.json:/app/firebase-key.json:ro
+    environment:
+      DATABASE_URL: "Host=db;Port=5432;Database=alertadb;Username=postgres;Password=password"
+      GOOGLE_APPLICATION_CREDENTIALS: "/app/firebase-key.json"
