@@ -1,3 +1,4 @@
+using System.Text;
 using AlertaDomesticoApi;
 using FirebaseAdmin;
 using FirebaseAdmin.Messaging;
@@ -13,6 +14,7 @@ var rawConn = Environment.GetEnvironmentVariable("DATABASE_URL")
 var connString = ConvertDatabaseUrlIfNeeded(rawConn);
 builder.Services.AddDbContext<AppDbContext>(options => options.UseNpgsql(connString));
 
+var firebaseBase64 = Environment.GetEnvironmentVariable("FIREBASE_CREDENTIALS_BASE64");
 var firebaseJson = Environment.GetEnvironmentVariable("FIREBASE_CREDENTIALS_JSON");
 var googleCredPath = Environment.GetEnvironmentVariable("GOOGLE_APPLICATION_CREDENTIALS");
 
@@ -23,6 +25,15 @@ if (FirebaseApp.DefaultInstance == null)
         FirebaseApp.Create(new AppOptions
         {
             Credential = GoogleCredential.GetApplicationDefault()
+        });
+    }
+    else if (!string.IsNullOrWhiteSpace(firebaseBase64))
+    {
+        var decodedJson = Encoding.UTF8.GetString(Convert.FromBase64String(firebaseBase64.Trim()));
+        var credential = CredentialFactory.FromJson<ServiceAccountCredential>(decodedJson).ToGoogleCredential();
+        FirebaseApp.Create(new AppOptions
+        {
+            Credential = credential
         });
     }
     else if (!string.IsNullOrWhiteSpace(firebaseJson))
@@ -146,7 +157,6 @@ app.MapPost("/api/alerts", async (AlertTriggerRequest req, AppDbContext db) =>
     });
 });
 
-// 1. Familiar confirma o atendimento pelo App Android
 app.MapPost("/api/alerts/{id:guid}/ack", async (Guid id, AppDbContext db) =>
 {
     var alert = await db.AlertEvents.FindAsync(id);
@@ -163,7 +173,6 @@ app.MapPost("/api/alerts/{id:guid}/ack", async (Guid id, AppDbContext db) =>
     return Results.Ok(new { alertId = alert.Id, status = alert.Status, acknowledgedAt = alert.AcknowledgedAt });
 });
 
-// 2. ESP32 consulta se o familiar já confirmou o chamado
 app.MapGet("/api/alerts/{id:guid}/status", async (Guid id, AppDbContext db) =>
 {
     var alert = await db.AlertEvents.FindAsync(id);
