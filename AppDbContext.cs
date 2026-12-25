@@ -6,6 +6,7 @@ public class Unit
 {
     public Guid Id { get; set; } = Guid.NewGuid();
     public string Name { get; set; } = string.Empty;
+    public string InviteCode { get; set; } = string.Empty;
     public DateTime CreatedAt { get; set; } = DateTime.UtcNow;
     public bool IsActive { get; set; } = true;
 
@@ -40,7 +41,8 @@ public class AlertEvent
     public string DeviceLocation { get; set; } = string.Empty;
     public DateTime TriggeredAt { get; set; } = DateTime.UtcNow;
     public DateTime? AcknowledgedAt { get; set; }
-    public string Status { get; set; } = "TRIGGERED"; // TRIGGERED, ACKNOWLEDGED
+    public string? AcknowledgedBy { get; set; }
+    public string Status { get; set; } = "TRIGGERED";
 }
 
 public class AppDbContext : DbContext

@@ -52,6 +52,8 @@ using (var scope = app.Services.CreateScope())
 {
     var db = scope.ServiceProvider.GetRequiredService<AppDbContext>();
     db.Database.EnsureCreated();
+    db.Database.ExecuteSqlRaw("ALTER TABLE \"AlertEvents\" ADD COLUMN IF NOT EXISTS \"AcknowledgedBy\" text;");
+    db.Database.ExecuteSqlRaw("ALTER TABLE \"Units\" ADD COLUMN IF NOT EXISTS \"InviteCode\" text NOT NULL DEFAULT '';");
 }
 
 app.MapGet("/", () => Results.Ok(new { status = "online", service = "Alerta Doméstico API" }));
@@ -59,27 +61,62 @@ app.MapGet("/", () => Results.Ok(new { status = "online", service = "Alerta Dom�
 app.MapPost("/api/setup-test", async (SetupRequest req, AppDbContext db) =>
 {
     var macNormalized = req.MacAddress.Trim().ToUpperInvariant();
+    var codeNormalized = (req.InviteCode ?? "CASA-1234").Trim().ToUpperInvariant();
 
-    var unit = new Unit { Name = req.UnitName };
+    var unit = new Unit { Name = req.UnitName, InviteCode = codeNormalized };
     var device = new Device
     {
         UnitId = unit.Id,
         MacAddress = macNormalized,
         LocationName = req.DeviceLocation ?? "Botão Principal"
     };
-    var member = new UnitMember
-    {
-        UnitId = unit.Id,
-        Name = req.MemberName,
-        FcmToken = req.FcmToken.Trim()
-    };
 
     db.Units.Add(unit);
     db.Devices.Add(device);
-    db.UnitMembers.Add(member);
-    await db.SaveChangesAsync();
 
-    return Results.Ok(new { message = "Cadastro realizado!", unitId = unit.Id, mac = macNormalized });
+    if (!string.IsNullOrWhiteSpace(req.FcmToken))
+    {
+        db.UnitMembers.Add(new UnitMember
+        {
+            UnitId = unit.Id,
+            Name = req.MemberName ?? "Familiar",
+            FcmToken = req.FcmToken.Trim()
+        });
+    }
+
+    await db.SaveChangesAsync();
+    return Results.Ok(new { message = "Unidade criada!", unitId = unit.Id, inviteCode = codeNormalized, mac = macNormalized });
+});
+
+app.MapPost("/api/units/join", async (JoinUnitRequest req, AppDbContext db) =>
+{
+    var code = req.InviteCode.Trim().ToUpperInvariant();
+    var token = req.FcmToken.Trim();
+
+    var unit = await db.Units
+        .Include(u => u.Members)
+        .FirstOrDefaultAsync(u => u.InviteCode == code && u.IsActive);
+
+    if (unit == null)
+        return Results.NotFound(new { error = "Código da casa não encontrado. Verifique com o administrador." });
+
+    var existingMember = unit.Members.FirstOrDefault(m => m.FcmToken == token);
+    if (existingMember != null)
+    {
+        existingMember.Name = req.MemberName.Trim();
+    }
+    else
+    {
+        db.UnitMembers.Add(new UnitMember
+        {
+            UnitId = unit.Id,
+            Name = req.MemberName.Trim(),
+            FcmToken = token
+        });
+    }
+
+    await db.SaveChangesAsync();
+    return Results.Ok(new { unitId = unit.Id, unitName = unit.Name, memberName = req.MemberName.Trim() });
 });
 
 app.MapPost("/api/alerts", async (AlertTriggerRequest req, AppDbContext db) =>
@@ -92,9 +129,7 @@ app.MapPost("/api/alerts", async (AlertTriggerRequest req, AppDbContext db) =>
         .FirstOrDefaultAsync(d => d.MacAddress == macNormalized);
 
     if (device == null || device.Unit == null)
-    {
         return Results.NotFound(new { error = $"Dispositivo {macNormalized} não cadastrado." });
-    }
 
     device.LastSeenAt = DateTime.UtcNow;
 
@@ -129,6 +164,7 @@ app.MapPost("/api/alerts", async (AlertTriggerRequest req, AppDbContext db) =>
 #pragma warning restore CS0618
             Data = new Dictionary<string, string>
             {
+                { "type", "EMERGENCY" },
                 { "title", $"🚨 EMERGÊNCIA - {device.Unit.Name}" },
                 { "body", $"Botão acionado em: {device.LocationName}" },
                 { "alertId", alert.Id.ToString() }
@@ -157,20 +193,76 @@ app.MapPost("/api/alerts", async (AlertTriggerRequest req, AppDbContext db) =>
     });
 });
 
-app.MapPost("/api/alerts/{id:guid}/ack", async (Guid id, AppDbContext db) =>
+app.MapPost("/api/alerts/{id:guid}/ack", async (Guid id, AckRequest? req, AppDbContext db) =>
 {
     var alert = await db.AlertEvents.FindAsync(id);
     if (alert == null)
         return Results.NotFound(new { error = "Alerta não encontrado." });
 
+    var unit = await db.Units
+        .Include(u => u.Members)
+        .FirstOrDefaultAsync(u => u.Id == alert.UnitId);
+
+    string responderName = "Um familiar";
+    var tokenSender = req?.FcmToken?.Trim();
+
+    if (!string.IsNullOrWhiteSpace(tokenSender) && unit != null)
+    {
+        var member = unit.Members.FirstOrDefault(m => m.FcmToken == tokenSender);
+        if (member != null && !string.IsNullOrWhiteSpace(member.Name))
+        {
+            responderName = member.Name;
+        }
+    }
+
     if (alert.Status != "ACKNOWLEDGED")
     {
         alert.Status = "ACKNOWLEDGED";
         alert.AcknowledgedAt = DateTime.UtcNow;
+        alert.AcknowledgedBy = responderName;
         await db.SaveChangesAsync();
+
+        if (unit != null && FirebaseApp.DefaultInstance != null)
+        {
+            var otherTokens = unit.Members
+                .Where(m => !string.IsNullOrWhiteSpace(m.FcmToken) && m.FcmToken != tokenSender)
+                .Select(m => m.FcmToken)
+                .Distinct()
+                .ToList();
+
+            if (otherTokens.Count > 0)
+            {
+#pragma warning disable CS0618
+                var infoMsg = new MulticastMessage
+                {
+                    Tokens = otherTokens,
+#pragma warning restore CS0618
+                    Data = new Dictionary<string, string>
+                    {
+                        { "type", "ACK_INFO" },
+                        { "title", $"✅ Atendimento assumido - {unit.Name}" },
+                        { "body", $"{responderName} confirmou que está atendendo ({alert.DeviceLocation})." },
+                        { "alertId", alert.Id.ToString() },
+                        { "acknowledgedBy", responderName }
+                    },
+                    Android = new AndroidConfig
+                    {
+                        Priority = Priority.High
+                    }
+                };
+
+                await FirebaseMessaging.DefaultInstance.SendEachForMulticastAsync(infoMsg);
+            }
+        }
     }
 
-    return Results.Ok(new { alertId = alert.Id, status = alert.Status, acknowledgedAt = alert.AcknowledgedAt });
+    return Results.Ok(new
+    {
+        alertId = alert.Id,
+        status = alert.Status,
+        acknowledgedBy = alert.AcknowledgedBy,
+        acknowledgedAt = alert.AcknowledgedAt
+    });
 });
 
 app.MapGet("/api/alerts/{id:guid}/status", async (Guid id, AppDbContext db) =>
@@ -179,7 +271,13 @@ app.MapGet("/api/alerts/{id:guid}/status", async (Guid id, AppDbContext db) =>
     if (alert == null)
         return Results.NotFound(new { error = "Alerta não encontrado." });
 
-    return Results.Ok(new { alertId = alert.Id, status = alert.Status, acknowledgedAt = alert.AcknowledgedAt });
+    return Results.Ok(new
+    {
+        alertId = alert.Id,
+        status = alert.Status,
+        acknowledgedBy = alert.AcknowledgedBy,
+        acknowledgedAt = alert.AcknowledgedAt
+    });
 });
 
 app.MapGet("/api/alerts", async (AppDbContext db) =>
@@ -201,8 +299,10 @@ static string ConvertDatabaseUrlIfNeeded(string input)
     var uri = new Uri(input);
     var userInfo = uri.UserInfo.Split(':');
     var port = uri.Port > 0 ? uri.Port : 5432;
+
     return $"Host={uri.Host};Port={port};Database={uri.AbsolutePath.TrimStart('/')};Username={userInfo[0]};Password={userInfo[1]};SSL Mode=Require;Trust Server Certificate=true";
 }
-
-record SetupRequest(string UnitName, string MacAddress, string? DeviceLocation, string MemberName, string FcmToken);
+record SetupRequest(string UnitName, string MacAddress, string? DeviceLocation, string? MemberName, string? FcmToken, string? InviteCode);
+record JoinUnitRequest(string InviteCode, string MemberName, string FcmToken);
 record AlertTriggerRequest(string MacAddress);
+record AckRequest(string? FcmToken);
